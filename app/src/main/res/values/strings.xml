@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Discord 翻译+</string>
+    <string name="xposed_description">Discord 安卓客户端消息自动翻译：识别非中文消息，调用任意 OpenAI 兼容 / Anthropic 接口内联显示译文，支持点击切换原文、悬浮球开关与多种译文样式。</string>
+</resources>
