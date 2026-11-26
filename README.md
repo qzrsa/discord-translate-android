@@ -31,7 +31,7 @@
 
 ## 安装
 
-1. 编译或下载 APK，安装到手机
+1. 从 [Releases](https://github.com/qzrsa/discord-translate-android/releases) 下载 APK（或自行编译），安装到手机
 2. 打开 **LSPosed** → 模块 → 启用「Discord 翻译+」
 3. 作用域只勾选 **Discord**
 4. 强制停止一次 Discord（或重启 Discord），重新打开
@@ -67,7 +67,7 @@ Discord 单条消息上限是 2000 字，所以默认值（4000 / 8000）实际�
 ## 从源码构建
 
 ```bash
-git clone <repo-url>
+git clone https://github.com/qzrsa/discord-translate-android.git
 cd discord-translate-android
 ./gradlew assembleDebug
 # 产物：app/build/outputs/apk/debug/app-debug.apk
