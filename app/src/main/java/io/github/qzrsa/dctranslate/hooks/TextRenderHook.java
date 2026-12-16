@@ -18,6 +18,7 @@ import io.github.qzrsa.dctranslate.core.TranslationException;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -288,7 +289,10 @@ public final class TextRenderHook {
             writeBack(view, sb);
             // Discord 偶尔会在写入后立刻自己重排一次，把新高度算回旧值，
             // 表现为"文本里有译文、屏幕上却只显示原文"。隔一帧再校一次。
-            if (translation != null) repaintLater(view, sb);
+            if (translation != null) {
+                repaintLater(view, sb);
+                scheduleHeightCheck(view, sb.toString());
+            }
         } catch (Throwable t) {
             android.util.Log.w(TAG, "apply 失败: " + t);
         }
@@ -313,11 +317,158 @@ public final class TextRenderHook {
             m.invoke(view, text, bufferType(m));
             view.requestLayout();
             view.invalidate();
+            kickRelayout(view);
             if (DEBUG) android.util.Log.i(TAG, "  回写成功 len=" + text.length());
         } catch (Throwable t) {
             android.util.Log.w(TAG, "回写失败: " + t);
         } finally {
             REENTER.set(Boolean.FALSE);
+        }
+    }
+
+    /**
+     * 回写文本后尽力触发一次常规重排。
+     *
+     * <p>注意：仅靠这一步并不足以修复"译文只显示一行"。原因是占位/译文在 RecyclerView 布局期或其缓存
+     * 有效期内写入时，requestLayout 会被父链上残留的 FORCE_LAYOUT 短路，而从根发起的遍历在部分
+     * 容器处被截断，RecyclerView 不会因此重新 measure 该行。真正的兜底在 {@link #manualRemeasureRow}。</p>
+     */
+    private static void kickRelayout(final View view) {
+        if (view == null) return;
+        try {
+            view.post(() -> {
+                try {
+                    if (!view.isAttachedToWindow()) return;
+                    View cur = view;
+                    for (int i = 0; i < 64 && cur != null; i++) {
+                        cur.forceLayout();
+                        android.view.ViewParent p = cur.getParent();
+                        cur = p instanceof View ? (View) p : null;
+                    }
+                    View root = view.getRootView();
+                    if (root != null) root.requestLayout();
+                    view.invalidate();
+                } catch (Throwable ignored) {
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean isRecycler(Object o) {
+        if (o == null) return false;
+        for (Class<?> c = o.getClass(); c != null; c = c.getSuperclass()) {
+            if ("androidx.recyclerview.widget.RecyclerView".equals(c.getName())) return true;
+        }
+        return false;
+    }
+
+    /**
+     * 译文写入后，若 TextView 的实际高度没有跟着文本行数增长，手动把所在消息行重新测量并布局。
+     *
+     * <p>现象：译文只显示开头几个字（第一行），要滑走再滑回才完整。</p>
+     *
+     * <p>实测根因：译文写入后 TextView.getLineCount() 已增长（如 11 行），但 getHeight() 仍是
+     * 占位时的旧高度（400，正常应为 620），新文本被旧高度硬裁掉。同宽手动 measure 能算出正确高度；
+     * 单纯 requestLayout 不行——Discord 的 R8 混淆掉了 RecyclerView 公开方法名，notifyItemChanged
+     * 这类反射不可用，而常规布局遍历也不会让 RecyclerView 重新 measure 这一行。</p>
+     *
+     * <p>因此这里做两层：① 手动按当前宽度/UNSPECIFIED 高度重测行根，并 layout 到新高度；
+     * ② 以 EXACTLY 宽 + AT_MOST 当前高调用消息列表 RecyclerView.measure()，走它的 autoMeasure
+     * 重新摆放各行，避免行高变化后与后续消息重叠。</p>
+     */
+    private static void manualRemeasureRow(final View view) {
+        try {
+            View itemRoot = null;
+            View cur = view;
+            for (int i = 0; i < 40 && cur != null; i++) {
+                android.view.ViewParent p = cur.getParent();
+                // 取最高的那个「父级是 RecyclerView」的祖先：行内的 MessageAccessoriesView
+                // 本身也是 RecyclerView，必须越过它，找到消息列表真正承载的 item 行根。
+                if (p instanceof View && isRecycler(p)) itemRoot = cur;
+                cur = p instanceof View ? (View) p : null;
+            }
+            if (itemRoot == null) return;
+            int w = itemRoot.getWidth();
+            if (w <= 0) w = itemRoot.getMeasuredWidth();
+            if (w <= 0) return;
+            int oldH = itemRoot.getHeight();
+            // 整条路径标脏，确保 measure 时不会命中旧的测量缓存
+            for (View v = view; v != null; v = v == itemRoot ? null
+                    : (v.getParent() instanceof View ? (View) v.getParent() : null)) {
+                v.forceLayout();
+            }
+            itemRoot.forceLayout();
+            itemRoot.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+            int newMh = itemRoot.getMeasuredHeight();
+            if (newMh > 0 && newMh != itemRoot.getHeight()) {
+                itemRoot.layout(itemRoot.getLeft(), itemRoot.getTop(),
+                        itemRoot.getLeft() + w, itemRoot.getTop() + newMh);
+            }
+            android.view.ViewParent rp = itemRoot.getParent();
+            boolean listRelayout = false;
+            if (rp instanceof View) {
+                final View rv = (View) rp;
+                // 行高变化后必须让消息列表重新摆放子行，否则本行会与后续消息重叠。
+                // 用 AT_MOST 高度调 RecyclerView.measure()：命中 autoMeasure →
+                // dispatchLayoutStep2 → onLayoutChildren，按新的行高重新摆放所有可见行。
+                rv.forceLayout();
+                int vw = rv.getWidth();
+                int vh = rv.getHeight();
+                if (vw > 0 && vh > 0) {
+                    rv.measure(View.MeasureSpec.makeMeasureSpec(vw, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(vh, View.MeasureSpec.AT_MOST));
+                    if (rv.getMeasuredHeight() != vh || rv.getHeight() != vh) {
+                        rv.layout(rv.getLeft(), rv.getTop(), rv.getLeft() + vw, rv.getTop() + rv.getHeight());
+                    }
+                    listRelayout = true;
+                }
+            }
+            android.util.Log.i(TAG, "manualRemeasure " + itemRoot.getClass().getSimpleName()
+                    + " oldH=" + oldH + " newH=" + newMh + " w=" + w + " listRelayout=" + listRelayout);
+        } catch (Throwable t) {
+            android.util.Log.w(TAG, "manualRemeasure 异常: " + t);
+        }
+    }
+
+    /** 已因高度不足重测过的视图+文本长度，避免同一行反复触发。 */
+    private static final Map<View, Integer> REBOUND = Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    /**
+     * 译文写入后延迟校验 TextView 的实际高度是否够容纳全部行。
+     *
+     * <p>高度明显不足（小于 行数×行高 的 90%）时调用 {@link #manualRemeasureRow} 修复。
+     * 延迟 260ms 是为了等 Discord 自己的一轮布局/重绘先跑完，避免和它抢。执行前会核对视图是否已被
+     * RecyclerView 回收给别的消息（文本必须仍是我们写入的那段），避免误伤其他行。</p>
+     */
+    private static void scheduleHeightCheck(final View view, final String expectedText) {
+        if (view == null || expectedText == null) return;
+        try {
+            view.postDelayed(() -> {
+                try {
+                    if (!view.isAttachedToWindow() || !(view instanceof TextView)) return;
+                    TextView tv = (TextView) view;
+                    CharSequence cur = tv.getText();
+                    // 视图可能已被 RecyclerView 回收给别的消息，确认还是我们写入的那段文本
+                    if (cur == null || !cur.toString().contentEquals(expectedText)) return;
+                    int lines = tv.getLineCount();
+                    int lineH = tv.getLineHeight();
+                    int h = tv.getHeight();
+                    if (lines <= 0 || lineH <= 0 || h <= 0) return;
+                    long need = (long) lines * (long) lineH;
+                    if (h >= need * 9 / 10) return;
+                    Integer done = REBOUND.get(view);
+                    if (done != null && done == expectedText.length()) return;
+                    REBOUND.put(view, expectedText.length());
+                    android.util.Log.i(TAG, "译文高度不足，重测该行: h=" + h + " need≈" + need
+                            + " lines=" + lines + " len=" + expectedText.length());
+                    manualRemeasureRow(view);
+                } catch (Throwable t) {
+                    android.util.Log.w(TAG, "高度校验异常: " + t);
+                }
+            }, 260L);
+        } catch (Throwable ignored) {
         }
     }
 
